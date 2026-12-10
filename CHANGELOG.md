@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **REST API and OpenAPI document** — `GET /api/tools` lists `{name, description, input_schema, access}` for the caller's scope, `POST /api/tools/{name}` calls a tool and returns `{"result": ...}` with JSON-text results parsed, and `GET /openapi.json` returns a valid OpenAPI 3.1 document with one operation per visible tool. REST uses the same tokens, and header-less clients can use the same paths under the secret-path prefix (`/<secret>/api/tools`).
 - **Agent access docs** — the README "Remote access" section documents tokens, scopes, both doors, REST/OpenAPI with curl examples, a compatibility table (Claude, Grok Bot, Meta Muse, ChatGPT dots), and how to run a second host from an exported `GARMINTOKENS` base64 token instead of sharing your Garmin password.
 
+### Fixed
+
+- **`mcp<2` upper bound** — `pyproject.toml` declared `mcp>=1.23.0` with no upper bound, so a fresh install without a lockfile (for example `uvx --from git+https://github.com/Aresdgi/garmin_mcp garmin-mcp`) resolved `mcp` 2.x, whose API this code does not use: `mcp.server.fastmcp`, `FastMCP.streamable_http_app()` and `app._mcp_server` are 1.x-only, so the server failed at import/startup. The requirement is now `mcp>=1.23.0,<2`.
+
 ### Security
 
 - Tokens are compared in constant time and never logged or echoed; a missing or invalid token is a `401` with `{"error": "unauthorized"}` and `WWW-Authenticate: Bearer`, and REST errors never include the token or the secret path.
