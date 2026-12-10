@@ -243,6 +243,7 @@ class TestCallTool:
         with _served(BOTH_TOKENS) as (client, calls):
             response = client.post(
                 "/api/tools/get_device_settings",
+                json={},
                 headers=_bearer(FULL_TOKEN),
             )
 
@@ -323,6 +324,22 @@ class TestRestErrors:
         payload = response.json()
         assert payload["error"] == "invalid arguments"
         assert "JSON object" in payload["detail"]
+        assert calls == []
+
+    @pytest.mark.parametrize("body", [b"", b" \t\r\n"])
+    def test_empty_rest_body_is_rejected_without_invoking_tool(self, body):
+        with _served(BOTH_TOKENS) as (client, calls):
+            response = client.post(
+                "/api/tools/get_activities",
+                content=body,
+                headers={**_bearer(FULL_TOKEN), "Content-Type": "application/json"},
+            )
+
+        assert response.status_code == 422
+        assert response.json() == {
+            "error": "invalid arguments",
+            "detail": "request body must be a JSON object",
+        }
         assert calls == []
 
     def test_invalid_arguments_are_a_422_with_pydantic_detail(self):

@@ -205,21 +205,29 @@ def exit_with_config_error(message: str) -> None:
 def _load_token(
     env: Mapping[str, str], direct_name: str, file_name: str
 ) -> str | None:
-    value = env.get(direct_name)
-    file_value = env.get(file_name)
-    if value and file_value:
+    if direct_name in env and file_name in env:
         exit_with_config_error(
             f"Must only provide one of {direct_name} and {file_name}, got both"
         )
-    if file_value:
+    if file_name in env:
+        source = file_name
         try:
-            with open(file_value, "r", encoding="utf-8") as handle:
-                value = handle.read().rstrip()
+            with open(env[file_name], "r", encoding="utf-8") as handle:
+                value = handle.read()
         except OSError:
             exit_with_config_error(
                 f"Could not read the file configured by {file_name}"
             )
-    return value or None
+    elif direct_name in env:
+        source = direct_name
+        value = env[direct_name]
+    else:
+        return None
+
+    token = value.strip()
+    if not token:
+        exit_with_config_error(f"{source} must not be empty or whitespace")
+    return token
 
 
 def load_access_settings(env: Mapping[str, str]) -> AccessSettings:

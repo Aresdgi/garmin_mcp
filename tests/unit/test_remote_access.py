@@ -207,6 +207,42 @@ class TestLoadAccessSettings:
         assert "from-file" not in stderr
         assert str(token_file) not in stderr
 
+    @pytest.mark.parametrize(
+        "name",
+        ["GARMIN_MCP_TOKEN", "GARMIN_MCP_READONLY_TOKEN"],
+    )
+    @pytest.mark.parametrize("value", ["", " ", " \t\r\n"])
+    def test_empty_token_value_exits_without_echoing_it(self, capsys, name, value):
+        with pytest.raises(SystemExit) as excinfo:
+            load_access_settings({name: value})
+
+        assert excinfo.value.code == 1
+        stderr = capsys.readouterr().err
+        assert name in stderr
+        assert "empty" in stderr
+        assert repr(value) not in stderr
+
+    @pytest.mark.parametrize(
+        "name",
+        ["GARMIN_MCP_TOKEN_FILE", "GARMIN_MCP_READONLY_TOKEN_FILE"],
+    )
+    @pytest.mark.parametrize("value", ["", " ", " \t\r\n"])
+    def test_empty_token_file_exits_without_echoing_it(
+        self, capsys, tmp_path, name, value
+    ):
+        token_file = tmp_path / "token"
+        token_file.write_text(value, encoding="utf-8")
+
+        with pytest.raises(SystemExit) as excinfo:
+            load_access_settings({name: str(token_file)})
+
+        assert excinfo.value.code == 1
+        stderr = capsys.readouterr().err
+        assert name in stderr
+        assert "empty" in stderr
+        assert str(token_file) not in stderr
+        assert repr(value) not in stderr
+
     def test_invalid_path_scope_exits_without_echoing_tokens(self, capsys):
         with pytest.raises(SystemExit) as excinfo:
             load_access_settings(

@@ -504,11 +504,11 @@ With a token configured there are two doors:
 | `/mcp` | `Authorization: Bearer <token>` or `X-API-Key: <token>` | the presented token's own scope |
 | `GARMIN_MCP_PATH` (e.g. `/<long-secret>/mcp`) | none, for clients that cannot send headers | `GARMIN_MCP_PATH_SCOPE` |
 
-Tokens are compared in constant time and are never logged or echoed. A missing or invalid token is a `401` with `{"error": "unauthorized"}` and `WWW-Authenticate: Bearer`. If `GARMIN_MCP_PATH` is `/mcp` itself there is no header-less door, and `GARMIN_MCP_PATH_SCOPE=off` disables it explicitly.
+Tokens are compared in constant time and are never logged or echoed. A missing or invalid token is a `401` with `{"error": "unauthorized"}` and `WWW-Authenticate: Bearer`. If `GARMIN_MCP_PATH` is `/mcp` itself there is no header-less door: `/mcp` is the authenticated door and `GARMIN_MCP_PATH_SCOPE` does not apply to it. Otherwise `GARMIN_MCP_PATH_SCOPE=off` disables the secret-path door.
 
 Every tool is classified as read or write in one registry, `TOOL_ACCESS` in `src/garmin_mcp/remote_access.py`, and a test fails if a registered tool is missing from it. A read-only token or a `readonly` path scope shows only read tools in `tools/list`, and calling a write tool fails before anything reaches Garmin with `tool not allowed for read-only access` over MCP and `403 {"error": "forbidden"}` over REST.
 
-Claude custom connectors cannot send a static `Authorization` header, so the secret-path door is what they use; keep that path private, because anyone who knows it gets that door's scope (default `full`). The path never reaches the logs: uvicorn access logging is disabled (it would print every request path), and the startup line masks all segments but a trailing `mcp` (`/***/mcp`; a single-segment path logs as `/***`).
+Claude custom connectors can send a static bearer token in an extra `Authorization` header, and also support no auth; ChatGPT dots send no static headers, so they need the secret-path door. Keep that path private, because anyone who knows it gets that door's scope (default `full`). The path never reaches the logs: uvicorn access logging is disabled (it would print every request path), and the startup line masks all segments but a trailing `mcp` (`/***/mcp`; a single-segment path logs as `/***`).
 
 ### REST API and OpenAPI
 
@@ -529,7 +529,7 @@ curl -s -H "Authorization: Bearer $GARMIN_MCP_TOKEN" \
   https://garmin.example.com/openapi.json
 ```
 
-A successful call returns `{"result": <tool result, parsed when it is JSON text>}`. Errors are JSON: `401 {"error": "unauthorized"}`, `403 {"error": "forbidden"}` for a write tool under a read-only scope, `404 {"error": "unknown tool"}`, `422 {"error": "invalid arguments", "detail": ...}` for a bad body or bad arguments, and `502 {"error": "garmin error", "detail": ...}` when the tool itself fails.
+A successful call returns `{"result": <tool result, parsed when it is JSON text>}`. The request body must be a JSON object: send `{}` for a tool that takes no arguments, because an empty or whitespace-only body is rejected with `422`. Errors are JSON: `401 {"error": "unauthorized"}`, `403 {"error": "forbidden"}` for a write tool under a read-only scope, `404 {"error": "unknown tool"}`, `422 {"error": "invalid arguments", "detail": ...}` for a bad body or bad arguments, and `502 {"error": "garmin error", "detail": ...}` when the tool itself fails.
 
 Clients that cannot send headers use the same endpoints under the secret path prefix, with that door's scope: `https://garmin.example.com/<long-secret>/api/tools`. `GET /openapi.json` is filtered by the caller's scope, so a read-only token gets exactly the read operations.
 

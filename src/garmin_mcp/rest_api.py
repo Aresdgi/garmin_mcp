@@ -217,7 +217,7 @@ async def _json_object(request: Request) -> dict[str, Any] | None:
     """Read the JSON object body, or None when it is not one."""
     raw = await request.body()
     if not raw.strip():
-        return {}
+        return None
     try:
         body = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):
