@@ -1,5 +1,7 @@
 # Garmin MCP Server — Enhanced Fork
 
+> **AI agent?** Read [AGENTS.md](AGENTS.md) first: install or connect from this URL alone, with no password in chat.
+
 > This is an **enhanced fork** of [Taxuspt/garmin_mcp](https://github.com/Taxuspt/garmin_mcp), originally licensed under MIT. This fork adds AI-powered workout builders, a full Garmin exercise catalog (1500+ exercises), and time-based exercise support.
 >
 > All original functionality from upstream is preserved and maintained.
