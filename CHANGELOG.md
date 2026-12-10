@@ -10,9 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Remote access over streamable HTTP** — Set `GARMIN_MCP_TRANSPORT=streamable-http` to serve the MCP endpoint on `GARMIN_MCP_HOST:GARMIN_MCP_PORT` at `GARMIN_MCP_PATH`, so one always-running instance is reachable from Claude Desktop, claude.ai, and the Claude mobile app as a custom connector (for example through Tailscale Funnel). stdio remains the default. Optional `GARMIN_MCP_ALLOWED_HOSTS` enables DNS-rebinding protection for the public host, and `GARMIN_MCP_STATELESS=true` runs without per-session state.
+- **Server tokens and read-only scope** — `GARMIN_MCP_TOKEN` (full access) and `GARMIN_MCP_READONLY_TOKEN` (read-only), plus `*_FILE` variants, authenticate the HTTP doors with `Authorization: Bearer` or `X-API-Key`, so agents never need your Garmin credentials. A plain `/mcp` endpoint takes the presented token's scope, while `GARMIN_MCP_PATH` keeps working without headers for clients that cannot send them, scoped by the new `GARMIN_MCP_PATH_SCOPE=full|readonly|off`. With a read-only token or scope, `tools/list` shows only read tools and write calls fail before reaching Garmin.
+- **REST API and OpenAPI document** — `GET /api/tools` lists `{name, description, input_schema, access}` for the caller's scope, `POST /api/tools/{name}` calls a tool and returns `{"result": ...}` with JSON-text results parsed, and `GET /openapi.json` returns a valid OpenAPI 3.1 document with one operation per visible tool. REST uses the same tokens, and header-less clients can use the same paths under the secret-path prefix (`/<secret>/api/tools`).
+- **Agent access docs** — the README "Remote access" section documents tokens, scopes, both doors, REST/OpenAPI with curl examples, a compatibility table (Claude, Grok Bot, Meta Muse, ChatGPT dots), and how to run a second host from an exported `GARMINTOKENS` base64 token instead of sharing your Garmin password.
 
 ### Security
 
+- Tokens are compared in constant time and never logged or echoed; a missing or invalid token is a `401` with `{"error": "unauthorized"}` and `WWW-Authenticate: Bearer`, and REST errors never include the token or the secret path.
+- Every registered tool is classified read or write in one explicit registry (`TOOL_ACCESS`), and a unit test fails if any registered tool is unclassified, so the read-only scope cannot silently let a write through.
 - The streamable HTTP server disables uvicorn access logging and logs the endpoint with every path segment masked except a trailing `mcp` (`/***/mcp`, `/***` for single-segment paths), so the secret path never reaches the logs.
 - `GARMIN_MCP_PATH` must start with `/` and must not contain `{`/`}` route parameters; errors never echo the supplied value.
 - `GARMIN_MCP_HOST`/`PORT`/`PATH`/`ALLOWED_HOSTS` are validated only for the streamable-http transport, so malformed HTTP settings cannot abort a stdio run.

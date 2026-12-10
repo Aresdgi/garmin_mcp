@@ -20,12 +20,15 @@ import hmac
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+if TYPE_CHECKING:
+    from garmin_mcp.rest_api import RestApi
 
 SCOPE_FULL = "full"
 SCOPE_READONLY = "readonly"
@@ -305,10 +308,18 @@ def _not_found() -> JSONResponse:
 class RemoteAccessMiddleware:
     """ASGI layer that authenticates doors and records their access scope."""
 
-    def __init__(self, app: ASGIApp, settings: AccessSettings, inner_path: str):
+    def __init__(
+        self,
+        app: ASGIApp,
+        settings: AccessSettings,
+        inner_path: str,
+        rest_api: RestApi | None = None,
+    ):
         self.app = app
         self.settings = settings
         self.inner_path = inner_path
+        self.rest_api = rest_api
+        self.rest_prefix = rest_prefix_for(inner_path)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -326,7 +337,7 @@ class RemoteAccessMiddleware:
                 # The FastMCP route still lives at the configured path.
                 scope["path"] = self.inner_path
                 scope["raw_path"] = self.inner_path.encode()
-            await self._forward(scope, receive, send, access_scope)
+            await self._forward(self.app, scope, receive, send, access_scope)
             return
 
         if path == self.inner_path:
@@ -334,18 +345,75 @@ class RemoteAccessMiddleware:
                 await _not_found()(scope, receive, send)
                 return
             await self._forward(
-                scope, receive, send, self.settings.path_scope
+                self.app, scope, receive, send, self.settings.path_scope
             )
+            return
+
+        if await self._serve_rest(scope, receive, send):
             return
 
         await _not_found()(scope, receive, send)
 
+    async def _serve_rest(
+        self, scope: Scope, receive: Receive, send: Send
+    ) -> bool:
+        """Serve a REST path and report whether it was handled."""
+        rest_api = self.rest_api
+        if rest_api is None:
+            return False
+
+        path = scope.get("path", "")
+
+        # Header-less clients use the secret prefix with that door's scope.
+        if self.rest_prefix and path.startswith(f"{self.rest_prefix}/"):
+            sub_path = path[len(self.rest_prefix) :]
+            if rest_api.handles(sub_path):
+                if self.settings.path_scope == SCOPE_OFF:
+                    return False
+                await self._forward_rest(
+                    rest_api,
+                    scope,
+                    receive,
+                    send,
+                    self.settings.path_scope,
+                    sub_path,
+                )
+                return True
+
+        if not rest_api.handles(path):
+            return False
+
+        access_scope = _token_scope(_header_token(scope), self.settings)
+        if access_scope is None:
+            await _unauthorized()(scope, receive, send)
+            return True
+        await self._forward_rest(rest_api, scope, receive, send, access_scope, path)
+        return True
+
+    async def _forward_rest(
+        self,
+        rest_api: RestApi,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        access_scope: str,
+        path: str,
+    ) -> None:
+        scope["path"] = path
+        scope["raw_path"] = path.encode()
+        await self._forward(rest_api, scope, receive, send, access_scope)
+
     async def _forward(
-        self, scope: Scope, receive: Receive, send: Send, access_scope: str
+        self,
+        app: ASGIApp,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        access_scope: str,
     ) -> None:
         state = scope.setdefault("state", {})
         state["garmin_access"] = access_scope
-        await self.app(scope, receive, send)
+        await app(scope, receive, send)
 
 
 def _request_scope(app: FastMCP) -> str:
@@ -387,13 +455,36 @@ def install_scope_guard(app: FastMCP) -> None:
     app._mcp_server.call_tool(validate_input=False)(scoped_call_tool)
 
 
+def rest_prefix_for(inner_path: str) -> str:
+    """Return the secret prefix the REST bridge lives under.
+
+    The configured MCP path minus a trailing ``/mcp``; e.g. ``/<secret>/mcp``
+    serves REST at ``/<secret>/api/...`` and ``/mcp`` leaves only the
+    authenticated ``/api/...`` paths.
+    """
+    stripped = inner_path.rstrip("/")
+    if stripped.endswith(AUTH_DOOR_PATH):
+        stripped = stripped[: -len(AUTH_DOOR_PATH)]
+    return stripped.rstrip("/")
+
+
 def build_remote_app(app: FastMCP, settings: AccessSettings) -> ASGIApp:
-    """Wrap the FastMCP streamable HTTP app with the token/scope doors."""
+    """Wrap the FastMCP streamable HTTP app with the token/scope doors.
+
+    The REST bridge and its OpenAPI document belong to that access layer, so
+    they only exist when a token is configured: without one the app behaves
+    exactly as it did before tokens were introduced.
+    """
     if not settings.enabled:
         return app.streamable_http_app()
     install_scope_guard(app)
+    # Imported here because rest_api builds on this module's registry,
+    # so a module-level import would be circular.
+    from garmin_mcp.rest_api import build_rest_app
+
     return RemoteAccessMiddleware(
         app.streamable_http_app(),
         settings,
         inner_path=app.settings.streamable_http_path,
+        rest_api=build_rest_app(app),
     )

@@ -487,10 +487,62 @@ By default the server speaks **stdio** and is launched by your MCP client. It ca
 | `GARMIN_MCP_PATH` | `/mcp` | HTTP endpoint path, e.g. `/<long-secret>/mcp`. Must start with `/` and must not contain `{` or `}` route parameters. |
 | `GARMIN_MCP_ALLOWED_HOSTS` | unset | Comma-separated `Host` headers to accept (DNS-rebinding protection). `127.0.0.1:*`, `localhost:*` and the `https://claude.ai` origin are added automatically; unset keeps FastMCP's default behaviour. |
 | `GARMIN_MCP_STATELESS` | `false` | `true`/`1` runs without per-session state, which suits a restartable background service. |
+| `GARMIN_MCP_TOKEN` | unset | Full-access server token for the HTTP doors. Agents authenticate with it instead of your Garmin password. |
+| `GARMIN_MCP_TOKEN_FILE` | unset | Read the full-access token from a file instead (never both). |
+| `GARMIN_MCP_READONLY_TOKEN` | unset | Optional read-only server token: it can list and call read tools only. |
+| `GARMIN_MCP_READONLY_TOKEN_FILE` | unset | Read the read-only token from a file instead (never both). |
+| `GARMIN_MCP_PATH_SCOPE` | `full` | Scope of the secret-path door: `full`, `readonly` or `off`. |
 
-The HTTP-only variables (`GARMIN_MCP_HOST`, `GARMIN_MCP_PORT`, `GARMIN_MCP_PATH`, `GARMIN_MCP_ALLOWED_HOSTS`) are only read when `GARMIN_MCP_TRANSPORT=streamable-http`, so malformed HTTP settings never break a stdio run.
+These variables are only read when `GARMIN_MCP_TRANSPORT=streamable-http`, so malformed HTTP or token settings never break a stdio run. With no token configured the server behaves exactly as before: one header-less MCP endpoint at `GARMIN_MCP_PATH`.
 
-Claude connectors cannot send an `Authorization` header, so the secret URL path **is** the only access control. Keep it private: anyone who knows the URL can read your Garmin data. The path never reaches the logs: uvicorn access logging is disabled (it would print every request path), and the startup line masks all segments but a trailing `mcp` (`/***/mcp`; a single-segment path logs as `/***`).
+### Doors, tokens and scopes
+
+With a token configured there are two doors:
+
+| Door | Authentication | Scope |
+| --- | --- | --- |
+| `/mcp` | `Authorization: Bearer <token>` or `X-API-Key: <token>` | the presented token's own scope |
+| `GARMIN_MCP_PATH` (e.g. `/<long-secret>/mcp`) | none, for clients that cannot send headers | `GARMIN_MCP_PATH_SCOPE` |
+
+Tokens are compared in constant time and are never logged or echoed. A missing or invalid token is a `401` with `{"error": "unauthorized"}` and `WWW-Authenticate: Bearer`. If `GARMIN_MCP_PATH` is `/mcp` itself there is no header-less door, and `GARMIN_MCP_PATH_SCOPE=off` disables it explicitly.
+
+Every tool is classified as read or write in one registry, `TOOL_ACCESS` in `src/garmin_mcp/remote_access.py`, and a test fails if a registered tool is missing from it. A read-only token or a `readonly` path scope shows only read tools in `tools/list`, and calling a write tool fails before anything reaches Garmin with `tool not allowed for read-only access` over MCP and `403 {"error": "forbidden"}` over REST.
+
+Claude custom connectors cannot send a static `Authorization` header, so the secret-path door is what they use; keep that path private, because anyone who knows it gets that door's scope (default `full`). The path never reaches the logs: uvicorn access logging is disabled (it would print every request path), and the startup line masks all segments but a trailing `mcp` (`/***/mcp`; a single-segment path logs as `/***`).
+
+### REST API and OpenAPI
+
+The same tools are also served as plain REST behind the same tokens, which is the smoothest door for an agent that does not speak MCP:
+
+```bash
+# List the tools this token can call: {name, description, input_schema, access}
+curl -s -H "Authorization: Bearer $GARMIN_MCP_TOKEN" \
+  https://garmin.example.com/api/tools
+
+# Call a tool: the JSON body is the tool input schema, the result is parsed JSON
+curl -s -H "Authorization: Bearer $GARMIN_MCP_TOKEN" \
+  -X POST https://garmin.example.com/api/tools/get_activities \
+  -d '{"start": 0, "limit": 5}'
+
+# Import the whole API into an agent that speaks OpenAPI 3.1
+curl -s -H "Authorization: Bearer $GARMIN_MCP_TOKEN" \
+  https://garmin.example.com/openapi.json
+```
+
+A successful call returns `{"result": <tool result, parsed when it is JSON text>}`. Errors are JSON: `401 {"error": "unauthorized"}`, `403 {"error": "forbidden"}` for a write tool under a read-only scope, `404 {"error": "unknown tool"}`, `422 {"error": "invalid arguments", "detail": ...}` for a bad body or bad arguments, and `502 {"error": "garmin error", "detail": ...}` when the tool itself fails.
+
+Clients that cannot send headers use the same endpoints under the secret path prefix, with that door's scope: `https://garmin.example.com/<long-secret>/api/tools`. `GET /openapi.json` is filtered by the caller's scope, so a read-only token gets exactly the read operations.
+
+### Agent compatibility
+
+| Agent | How it connects here |
+| --- | --- |
+| Claude (web, desktop, mobile custom connectors) | MCP over streamable HTTP with a bearer header, or the secret-path door without headers. Custom connectors only connect on port 443. |
+| Grok Bot | MCP over streamable HTTP with a static bearer/custom header, or its OAuth flow. |
+| Meta Muse | The REST API and `openapi.json`, with the token in its credential store, or through an MCP bridge. Muse has no MCP setting of its own. |
+| ChatGPT dots | ChatGPT custom MCP, which sends no static headers: use the secret-path door. |
+
+Agents never need your Garmin credentials: they only get a revocable server token, and the Garmin login stays on this machine.
 
 Authenticate once with `garmin-mcp-auth` so `~/.garminconnect` holds valid tokens, then keep the server running with a launchd agent, `~/Library/LaunchAgents/local.garmin-mcp.plist`:
 
@@ -554,6 +606,23 @@ tailscale --socket=~/tailscaled-garmin.sock funnel --bg --https=443 http://127.0
 ```
 
 That node is reachable at `https://garmin.example-tailnet.ts.net/REPLACE-WITH-LONG-SECRET/mcp`, and `GARMIN_MCP_ALLOWED_HOSTS` lists the hostname without a port (`my-mac.example-tailnet.ts.net`, or `garmin.example-tailnet.ts.net` for the dedicated node).
+
+### Run it on another host without sharing your password
+
+To run a second instance (a spare server, or an agent host) without typing your Garmin password there, authenticate once on a trusted machine with tokens in a separate directory:
+
+```bash
+garmin-mcp-auth --token-path ~/.garmin_tokens
+```
+
+It writes the base64 token string to `~/.garminconnect_base64` (or the path in `GARMINTOKENS_BASE64`). Give that string to the other host as `GARMINTOKENS` through its own secret store (a systemd `EnvironmentFile`, a container secret, launchd `EnvironmentVariables`), never through chat or a commit:
+
+```bash
+# On the other host, in its secret store:
+#   GARMINTOKENS=<the base64 string from the trusted machine>
+```
+
+`garminconnect` loads a `GARMINTOKENS` value longer than 512 characters as base64 token data, so no password or MFA code is involved. Treat that string like a password: it grants full access to your Garmin account until you revoke the session, so keep it in a secret store and rotate it by re-authenticating.
 
 ## Usage Examples
 
