@@ -4,9 +4,11 @@ Modular MCP Server for Garmin Connect Data
 
 import os
 import sys
+from collections.abc import Mapping
 
 import requests
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 from garth.exc import GarthHTTPError
 from garminconnect import Garmin, GarminConnectAuthenticationError
@@ -202,8 +204,129 @@ def init_api(email, password):
     return garmin
 
 
+VALID_TRANSPORTS = ("stdio", "streamable-http")
+
+
+def _exit_with_config_error(message: str):
+    """Report an invalid server configuration and stop with a non-zero exit."""
+    print(f"ERROR: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def load_server_settings(env: Mapping[str, str]) -> dict:
+    """Read the HTTP transport configuration from environment variables.
+
+    Returns the FastMCP constructor keyword arguments plus the transport name
+    to pass to ``FastMCP.run()``. HTTP-only settings are validated only for the
+    streamable-http transport, so they can never break a stdio setup.
+    """
+    transport = env.get("GARMIN_MCP_TRANSPORT", "stdio")
+    if transport not in VALID_TRANSPORTS:
+        _exit_with_config_error(
+            "GARMIN_MCP_TRANSPORT must be one of "
+            f"{', '.join(VALID_TRANSPORTS)}, got {transport!r}"
+        )
+
+    host = env.get("GARMIN_MCP_HOST", "127.0.0.1")
+    port = 8000
+    path = "/mcp"
+    transport_security = None
+
+    if transport == "streamable-http":
+        port_raw = env.get("GARMIN_MCP_PORT", "8000")
+        try:
+            port = int(port_raw)
+        except ValueError:
+            _exit_with_config_error(
+                f"GARMIN_MCP_PORT must be an integer, got {port_raw!r}"
+            )
+
+        path = env.get("GARMIN_MCP_PATH", "/mcp")
+        # Never echo the path back: it is the only access secret.
+        if not path.startswith("/"):
+            _exit_with_config_error("GARMIN_MCP_PATH must start with '/'")
+        if "{" in path or "}" in path:
+            _exit_with_config_error(
+                "GARMIN_MCP_PATH must not contain '{' or '}' route parameters"
+            )
+
+        allowed_hosts = [
+            entry.strip()
+            for entry in env.get("GARMIN_MCP_ALLOWED_HOSTS", "").split(",")
+            if entry.strip()
+        ]
+        if allowed_hosts:
+            transport_security = TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=allowed_hosts + ["127.0.0.1:*", "localhost:*"],
+                allowed_origins=[
+                    f"https://{entry}"
+                    for entry in allowed_hosts
+                    if "*" not in entry
+                ]
+                + ["https://claude.ai"],
+            )
+
+    return {
+        "transport": transport,
+        "host": host,
+        "port": port,
+        "streamable_http_path": path,
+        "transport_security": transport_security,
+        "stateless_http": env.get("GARMIN_MCP_STATELESS", "").strip().lower()
+        in ("true", "1"),
+    }
+
+
+def mask_endpoint_path(path: str) -> str:
+    """Hide endpoint path segments, keeping only a trailing 'mcp' segment.
+
+    Only the last segment of a multi-segment path may stay readable, and only
+    when it is literally 'mcp': '/<secret>/mcp' logs as '/***/mcp',
+    '/<secret>/endpoint' as '/***/***', and '/<secret>' as '/***'.
+    """
+    segments = [segment for segment in path.split("/") if segment]
+    if len(segments) >= 2 and segments[-1].lower() == "mcp":
+        return "/" + "/".join(["***"] * (len(segments) - 1) + ["mcp"])
+    return "/" + "/".join(["***"] * len(segments))
+
+
+def build_uvicorn_config(app):
+    """Build the uvicorn config for the streamable HTTP app.
+
+    Access logging is disabled on purpose: uvicorn logs the full request path,
+    which carries the secret endpoint segment.
+    """
+    import uvicorn
+
+    return uvicorn.Config(
+        app.streamable_http_app(),
+        host=app.settings.host,
+        port=app.settings.port,
+        log_level=app.settings.log_level.lower(),
+        access_log=False,
+    )
+
+
+def run_streamable_http(app) -> None:
+    """Serve the streamable HTTP app without logging request paths."""
+    import anyio
+    import uvicorn
+
+    config = build_uvicorn_config(app)
+    server = uvicorn.Server(config)
+
+    async def serve() -> None:
+        await server.serve()
+
+    anyio.run(serve)
+
+
 def main():
     """Initialize the MCP server and register all tools"""
+
+    # Read transport configuration first so invalid settings fail fast
+    server_settings = load_server_settings(os.environ)
 
     # Initialize Garmin client
     garmin_client = init_api(email, password)
@@ -229,7 +352,14 @@ def main():
     workout_builders.configure(garmin_client)
 
     # Create the MCP app
-    app = FastMCP("Garmin Connect v1.0")
+    app = FastMCP(
+        "Garmin Connect v1.0",
+        host=server_settings["host"],
+        port=server_settings["port"],
+        streamable_http_path=server_settings["streamable_http_path"],
+        transport_security=server_settings["transport_security"],
+        stateless_http=server_settings["stateless_http"],
+    )
 
     # Register tools from all modules
     app = activity_management.register_tools(app)
@@ -249,8 +379,19 @@ def main():
     # Register resources (workout templates)
     app = workout_templates.register_resources(app)
 
-    # Run the MCP server
-    app.run()
+    if server_settings["transport"] == "streamable-http":
+        # The path may carry a secret segment, so mask it in the logs
+        print(
+            "Garmin MCP streamable HTTP endpoint: "
+            f"http://{server_settings['host']}:{server_settings['port']}"
+            f"{mask_endpoint_path(server_settings['streamable_http_path'])}",
+            file=sys.stderr,
+        )
+        # FastMCP's own HTTP runner logs every request path through uvicorn's
+        # access log, which would leak the secret, so serve it ourselves
+        run_streamable_http(app)
+    else:
+        app.run(transport="stdio")
 
 
 if __name__ == "__main__":

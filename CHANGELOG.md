@@ -5,6 +5,18 @@ All notable changes to this enhanced fork will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Remote access over streamable HTTP** — Set `GARMIN_MCP_TRANSPORT=streamable-http` to serve the MCP endpoint on `GARMIN_MCP_HOST:GARMIN_MCP_PORT` at `GARMIN_MCP_PATH`, so one always-running instance is reachable from Claude Desktop, claude.ai, and the Claude mobile app as a custom connector (for example through Tailscale Funnel). stdio remains the default. Optional `GARMIN_MCP_ALLOWED_HOSTS` enables DNS-rebinding protection for the public host, and `GARMIN_MCP_STATELESS=true` runs without per-session state.
+
+### Security
+
+- The streamable HTTP server disables uvicorn access logging and logs the endpoint with every path segment masked except a trailing `mcp` (`/***/mcp`, `/***` for single-segment paths), so the secret path never reaches the logs.
+- `GARMIN_MCP_PATH` must start with `/` and must not contain `{`/`}` route parameters; errors never echo the supplied value.
+- `GARMIN_MCP_HOST`/`PORT`/`PATH`/`ALLOWED_HOSTS` are validated only for the streamable-http transport, so malformed HTTP settings cannot abort a stdio run.
+
 ## [0.3.0] - 2026-05-07
 
 ### Added

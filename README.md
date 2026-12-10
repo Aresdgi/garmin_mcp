@@ -475,6 +475,85 @@ docker volume rm garmin_mcp_garmin-tokens
 
 To use the Dockerized MCP server with Claude Desktop, you can configure it to communicate with the container. However, note that MCP servers typically communicate via stdio, which works best with direct process execution. For Docker-based deployments, consider using the standard `uvx` method shown in the [With Claude Desktop](#with-claude-desktop) section instead.
 
+## Remote access (streamable HTTP)
+
+By default the server speaks **stdio** and is launched by your MCP client. It can also listen over **streamable HTTP**, so one instance kept running on a machine (for example this Mac) is reachable from Claude Desktop, claude.ai, and the Claude mobile app.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GARMIN_MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http`. Any other value exits with a clear error. |
+| `GARMIN_MCP_HOST` | `127.0.0.1` | Interface to bind. Keep the loopback address when fronting it with Tailscale. |
+| `GARMIN_MCP_PORT` | `8000` | Port to bind. |
+| `GARMIN_MCP_PATH` | `/mcp` | HTTP endpoint path, e.g. `/<long-secret>/mcp`. Must start with `/` and must not contain `{` or `}` route parameters. |
+| `GARMIN_MCP_ALLOWED_HOSTS` | unset | Comma-separated `Host` headers to accept (DNS-rebinding protection). `127.0.0.1:*`, `localhost:*` and the `https://claude.ai` origin are added automatically; unset keeps FastMCP's default behaviour. |
+| `GARMIN_MCP_STATELESS` | `false` | `true`/`1` runs without per-session state, which suits a restartable background service. |
+
+The HTTP-only variables (`GARMIN_MCP_HOST`, `GARMIN_MCP_PORT`, `GARMIN_MCP_PATH`, `GARMIN_MCP_ALLOWED_HOSTS`) are only read when `GARMIN_MCP_TRANSPORT=streamable-http`, so malformed HTTP settings never break a stdio run.
+
+Claude connectors cannot send an `Authorization` header, so the secret URL path **is** the only access control. Keep it private: anyone who knows the URL can read your Garmin data. The path never reaches the logs: uvicorn access logging is disabled (it would print every request path), and the startup line masks all segments but a trailing `mcp` (`/***/mcp`; a single-segment path logs as `/***`).
+
+Authenticate once with `garmin-mcp-auth` so `~/.garminconnect` holds valid tokens, then keep the server running with a launchd agent, `~/Library/LaunchAgents/local.garmin-mcp.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.garmin-mcp</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/you/.local/bin/uv</string>
+        <string>run</string>
+        <string>--directory</string>
+        <string>/path/to/garmin_mcp</string>
+        <string>garmin-mcp</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>GARMIN_MCP_TRANSPORT</key>
+        <string>streamable-http</string>
+        <key>GARMIN_MCP_HOST</key>
+        <string>127.0.0.1</string>
+        <key>GARMIN_MCP_PORT</key>
+        <string>8765</string>
+        <key>GARMIN_MCP_PATH</key>
+        <string>/REPLACE-WITH-LONG-SECRET/mcp</string>
+        <key>GARMIN_MCP_ALLOWED_HOSTS</key>
+        <string>my-mac.example-tailnet.ts.net</string>
+        <key>GARMIN_MCP_STATELESS</key>
+        <string>true</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/you/Library/Logs/garmin-mcp.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/you/Library/Logs/garmin-mcp.log</string>
+</dict>
+</plist>
+```
+
+Load it and publish the loopback port over HTTPS with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel):
+
+```bash
+launchctl load ~/Library/LaunchAgents/local.garmin-mcp.plist
+tailscale funnel --bg --https=443 http://127.0.0.1:8765
+```
+
+Then add the server in Claude under **Settings → Connectors → Add custom connector** with the URL `https://my-mac.example-tailnet.ts.net/REPLACE-WITH-LONG-SECRET/mcp`. The same connector is available in Claude Desktop and the Claude mobile app.
+
+Claude custom connectors only connect on **port 443**: on any other port the connection fails before a request reaches the server. If another tailnet-only service on this machine already holds 443, run a second, dedicated Tailscale node in userspace instead of moving it — that node has its own hostname and therefore its own 443:
+
+```bash
+tailscaled --tun=userspace-networking --statedir=~/tailscaled-garmin --socket=~/tailscaled-garmin.sock
+tailscale --socket=~/tailscaled-garmin.sock up --hostname=garmin
+tailscale --socket=~/tailscaled-garmin.sock funnel --bg --https=443 http://127.0.0.1:8765
+```
+
+That node is reachable at `https://garmin.example-tailnet.ts.net/REPLACE-WITH-LONG-SECRET/mcp`, and `GARMIN_MCP_ALLOWED_HOSTS` lists the hostname without a port (`my-mac.example-tailnet.ts.net`, or `garmin.example-tailnet.ts.net` for the dedicated node).
 
 ## Usage Examples
 
