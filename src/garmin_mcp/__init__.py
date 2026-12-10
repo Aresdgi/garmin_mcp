@@ -28,6 +28,12 @@ from garmin_mcp import data_management
 from garmin_mcp import womens_health
 from garmin_mcp import nutrition
 from garmin_mcp import workout_builders
+from garmin_mcp.remote_access import (
+    AccessSettings,
+    build_remote_app,
+    exit_with_config_error as _exit_with_config_error,
+    load_access_settings,
+)
 
 
 def is_interactive_terminal() -> bool:
@@ -207,12 +213,6 @@ def init_api(email, password):
 VALID_TRANSPORTS = ("stdio", "streamable-http")
 
 
-def _exit_with_config_error(message: str):
-    """Report an invalid server configuration and stop with a non-zero exit."""
-    print(f"ERROR: {message}", file=sys.stderr)
-    raise SystemExit(1)
-
-
 def load_server_settings(env: Mapping[str, str]) -> dict:
     """Read the HTTP transport configuration from environment variables.
 
@@ -291,16 +291,23 @@ def mask_endpoint_path(path: str) -> str:
     return "/" + "/".join(["***"] * len(segments))
 
 
-def build_uvicorn_config(app):
+def build_uvicorn_config(app, access: AccessSettings | None = None):
     """Build the uvicorn config for the streamable HTTP app.
 
-    Access logging is disabled on purpose: uvicorn logs the full request path,
-    which carries the secret endpoint segment.
+    When tokens are configured the app is wrapped in the access layer so both
+    doors require the right authentication and scope. Access logging is
+    disabled on purpose: uvicorn logs the full request path, which carries the
+    secret endpoint segment.
     """
     import uvicorn
 
+    if access is not None and access.enabled:
+        asgi_app = build_remote_app(app, access)
+    else:
+        asgi_app = app.streamable_http_app()
+
     return uvicorn.Config(
-        app.streamable_http_app(),
+        asgi_app,
         host=app.settings.host,
         port=app.settings.port,
         log_level=app.settings.log_level.lower(),
@@ -308,12 +315,12 @@ def build_uvicorn_config(app):
     )
 
 
-def run_streamable_http(app) -> None:
+def run_streamable_http(app, access: AccessSettings | None = None) -> None:
     """Serve the streamable HTTP app without logging request paths."""
     import anyio
     import uvicorn
 
-    config = build_uvicorn_config(app)
+    config = build_uvicorn_config(app, access)
     server = uvicorn.Server(config)
 
     async def serve() -> None:
@@ -327,6 +334,9 @@ def main():
 
     # Read transport configuration first so invalid settings fail fast
     server_settings = load_server_settings(os.environ)
+    access_settings = None
+    if server_settings["transport"] == "streamable-http":
+        access_settings = load_access_settings(os.environ)
 
     # Initialize Garmin client
     garmin_client = init_api(email, password)
@@ -389,7 +399,10 @@ def main():
         )
         # FastMCP's own HTTP runner logs every request path through uvicorn's
         # access log, which would leak the secret, so serve it ourselves
-        run_streamable_http(app)
+        if access_settings is not None and access_settings.enabled:
+            run_streamable_http(app, access_settings)
+        else:
+            run_streamable_http(app)
     else:
         app.run(transport="stdio")
 

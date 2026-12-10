@@ -13,6 +13,7 @@ from garmin_mcp import (
     mask_endpoint_path,
     run_streamable_http,
 )
+from garmin_mcp.remote_access import AccessSettings
 
 STREAMABLE_HTTP = {"GARMIN_MCP_TRANSPORT": "streamable-http"}
 
@@ -186,6 +187,20 @@ class TestBuildUvicornConfig:
         assert config.port == 8765
         assert config.log_level == "info"
 
+    def test_token_access_layer_keeps_access_logging_disabled(self):
+        """Adding the auth layer must not re-enable path logging."""
+        app = FastMCP(
+            "Garmin Connect v1.0",
+            host="0.0.0.0",
+            port=8765,
+            streamable_http_path="/s3cret-token/mcp",
+        )
+
+        config = build_uvicorn_config(app, AccessSettings(token="s3cret-token"))
+
+        assert config.access_log is False
+        assert config.port == 8765
+
     def test_runner_serves_the_quiet_config(self, monkeypatch):
         app = FastMCP("Garmin Connect v1.0", port=8765)
         served = []
@@ -259,3 +274,51 @@ class TestMainWiring:
         stderr = capsys.readouterr().err
         assert "s3cret-token" not in stderr
         assert "/***/mcp" in stderr
+
+    def test_token_configuration_wires_the_access_layer(self, monkeypatch, capsys):
+        fastmcp_cls, app, runner = self._run_main(
+            monkeypatch,
+            **STREAMABLE_HTTP,
+            GARMIN_MCP_PATH="/s3cret-token/mcp",
+            GARMIN_MCP_TOKEN="full-access-token",
+            GARMIN_MCP_READONLY_TOKEN="read-only-token",
+            GARMIN_MCP_PATH_SCOPE="readonly",
+        )
+
+        runner.assert_called_once()
+        called_app, access = runner.call_args.args
+        assert called_app is app
+        assert access.enabled is True
+        assert access.token == "full-access-token"
+        assert access.readonly_token == "read-only-token"
+        assert access.path_scope == "readonly"
+
+        stderr = capsys.readouterr().err
+        assert "full-access-token" not in stderr
+        assert "read-only-token" not in stderr
+        assert "s3cret-token" not in stderr
+
+    def test_conflicting_token_settings_exit_before_login(
+        self, monkeypatch, capsys, tmp_path
+    ):
+        token_file = tmp_path / "token"
+        token_file.write_text("from-file", encoding="utf-8")
+        monkeypatch.setenv("GARMIN_MCP_TRANSPORT", "streamable-http")
+        monkeypatch.setenv("GARMIN_MCP_TOKEN", "from-env")
+        monkeypatch.setenv("GARMIN_MCP_TOKEN_FILE", str(token_file))
+        init_api = Mock()
+        runner = Mock()
+
+        with patch("garmin_mcp.init_api", init_api), patch(
+            "garmin_mcp.FastMCP", return_value=Mock()
+        ), patch("garmin_mcp.run_streamable_http", runner):
+            with pytest.raises(SystemExit) as excinfo:
+                main()
+
+        assert excinfo.value.code == 1
+        init_api.assert_not_called()
+        runner.assert_not_called()
+        stderr = capsys.readouterr().err
+        assert "GARMIN_MCP_TOKEN" in stderr
+        assert "GARMIN_MCP_TOKEN_FILE" in stderr
+        assert "from-env" not in stderr
